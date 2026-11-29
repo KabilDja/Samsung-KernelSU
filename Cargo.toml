@@ -27,3 +27,5 @@ panic = "abort"
 
 [profile.release.package.ksud]
 codegen-units = 1
+
+# ci verify
