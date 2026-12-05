@@ -31,5 +31,13 @@ fun getVersionCode(): Int {
 }
 
 fun getVersionName(): String {
-    return getGitDescribe()
+    // Use the release tag for tagged builds; keep the current display version for other builds.
+    val refName = System.getenv("GITHUB_REF_NAME")
+    return if (refName != null && refName.startsWith("v")) {
+        "Samsung $refName"
+    } else {
+        val process = Runtime.getRuntime().exec(arrayOf("git", "rev-parse", "--short", "HEAD"))
+        val shortSha = process.inputStream.bufferedReader().use { it.readText().trim() }
+        "Samsung dev-$shortSha"
+    }
 }
