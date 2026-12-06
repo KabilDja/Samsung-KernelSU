@@ -1,0 +1,126 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream ref to sync to"
+        default: "main"
+      dry_run:
+        description: "Push to sync/dry-run only, no pull request"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+
+concurrency:
+  group: sync-upstream-${{ github.event_name == 'push' && 'mirror' || 'sync' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+      UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Sync to upstream with a single commit on top
+        run: |
+          set -euo pipefail
+          UPSTREAM=https://github.com/tiann/KernelSU.git
+          git config user.name "KabilDja"
+          git config user.email "40713146+KabilDja@users.noreply.github.com"
+          git fetch --no-tags "$UPSTREAM" main
+          UPMAIN=$(git rev-parse FETCH_HEAD)
+          git fetch --no-tags "$UPSTREAM" "$UPSTREAM_REF"
+          NEW=$(git rev-parse FETCH_HEAD)
+          OLD=$(git merge-base origin/main "$NEW")
+
+          if [ "$DRY_RUN" != "true" ] && [ "$UPSTREAM_REF" = "main" ] && git merge-base --is-ancestor "$NEW" origin/main; then
+            echo "Already up to date."
+            exit 0
+          fi
+
+          # main must be upstream plus exactly one commit
+          BASE=$(git merge-base origin/main "$UPMAIN")
+          if [ "$(git rev-list --count "$BASE"..origin/main)" != "1" ]; then
+            echo "main is not exactly one commit ahead of upstream; stopping."
+            exit 1
+          fi
+          OWN=$(git rev-parse origin/main)
+
+          git checkout -q -B sync/upstream "$NEW"
+          if ! git cherry-pick --allow-empty "$OWN"; then
+            # Files deleted in the fork stay deleted
+            for f in $(git diff --name-only --diff-filter=U); do
+              if git status --porcelain -- "$f" | grep -q '^UD'; then
+                git rm -q -- "$f"
+              fi
+            done
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "Conflicts that need a person:"
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+            GIT_EDITOR=true git cherry-pick --continue
+          fi
+
+          if [ "$(git rev-list --count "$NEW"..HEAD)" != "1" ]; then
+            echo "Result is not a single commit; stopping."
+            exit 1
+          fi
+
+          {
+            echo "Syncs the fork with upstream tiann/KernelSU."
+            echo
+            echo "Upstream commits:"
+            git log --format='- %h %s' "$OLD..$NEW"
+            LINKS=$(git diff "$OLD" "$NEW" -- . ':!website' | grep -E '^\+[^+].*https?://' || true)
+            if [ -n "$LINKS" ]; then
+              echo
+              echo "Added lines with links:"
+              echo '```'
+              echo "$LINKS" | head -n 40
+              echo '```'
+            fi
+          } > /tmp/pr-body.md
+
+          if [ "$DRY_RUN" = "true" ]; then
+            git push --force origin HEAD:refs/heads/sync/dry-run
+            git log --oneline -3
+            exit 0
+          fi
+
+          git push --force origin HEAD:refs/heads/sync/upstream
+          TITLE=$(git log -1 --format=%s "$OWN" | sed -E 's/( \(#[0-9]+\))+$//')
+          N=$(gh pr list --head sync/upstream --state open --json number --jq '.[0].number // empty')
+          if [ -n "$N" ]; then
+            gh pr edit "$N" --title "$TITLE" --body-file /tmp/pr-body.md
+          else
+            gh pr create --base main --head sync/upstream --title "$TITLE" --body-file /tmp/pr-body.md
+          fi
+
+  mirror-backup:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Keep Backup equal to main
+        run: git push --force origin HEAD:refs/heads/Backup
